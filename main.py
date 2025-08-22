@@ -1,21 +1,30 @@
 """
 Agent: Perception -> Reasoning -> Action Executor with Async, Structured, Non-Blocking Logging
 
+This enhanced version incorporates an LLM-based reasoning engine (Gemini),
+explicit state management, and content-type sniffing in the action executor.
+
 Requirements:
-  pip install httpx[http2] beautifulsoup4 lxml tenacity
+pip install httpx[http2] beautifulsoup4 lxml tenacity google-generativeai python-dotenv
+
+Setup:
+ - Create a .env file in the same directory.
+ - Add your Gemini API key to the .env file:
+   GEMINI_API_KEY="your_api_key_here"
 
 Usage:
-  python agent.py
-  (or import Agent and call await agent.run(...))
+python agent.py
+(or import Agent and call await agent.run(...))
 
 Ethics/Compliance:
-  - Respect target site ToS & robots.txt.
-  - Only scrape what you're allowed to.
+- Respect target site ToS & robots.txt.
+- Only scrape what you're allowed to.
 """
 
 import asyncio
 import base64
 import json
+import os
 import re
 import sys
 import time
@@ -24,16 +33,22 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
-import httpx  # Async HTTP client (pooling, HTTP/2)
-from bs4 import BeautifulSoup  # HTML parsing
+import httpx # Async HTTP client
+from bs4 import BeautifulSoup # HTML parsing
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter, retry_if_exception_type
+import google.generativeai as genai
+from dotenv import load_dotenv
 
 import logging
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from queue import Queue
 
+# Load environment variables from .env file
+load_dotenv()
+
 # ------------------------------
 # Structured, Async Logging
+# (No changes from original - this setup is excellent)
 # ------------------------------
 
 class JsonFormatter(logging.Formatter):
@@ -59,27 +74,18 @@ def build_async_logger(
 ) -> Tuple[logging.Logger, QueueListener]:
     """
     Create a non-blocking logger: QueueHandler in main tasks, QueueListener flushes to handlers in a background thread.
-    See Python logging cookbook for the pattern.
     """
     log_queue: Queue = Queue(-1)
-
-    # Final sinks (executed by the listener thread)
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(JsonFormatter())
     console.setLevel(level)
-
     rotating = RotatingFileHandler(logfile, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
     rotating.setFormatter(JsonFormatter())
     rotating.setLevel(level)
-
-    # Listener that drains the queue and writes to handlers
     listener = QueueListener(log_queue, console, rotating, respect_handler_level=True)
     listener.start()
-
-    # Logger that only enqueues
     logger = logging.getLogger(name)
     logger.setLevel(level)
-    # Avoid duplicate handlers if rebuild
     logger.handlers.clear()
     logger.addHandler(QueueHandler(log_queue))
     logger.propagate = False
@@ -87,7 +93,7 @@ def build_async_logger(
 
 
 # ------------------------------
-# Config
+# Config & Data Structures
 # ------------------------------
 
 @dataclass
@@ -104,23 +110,41 @@ class AgentConfig:
     max_connections: int = 30
     max_keepalive: int = 10
     retry_attempts: int = 4
-    respect_robots_txt: bool = False  # set True if you want to check robots.txt
-    debug_dump_html: bool = False     # set True to write full HTML snapshots for debugging
+    respect_robots_txt: bool = False
+    debug_dump_html: bool = False
+
+@dataclass
+class MissionState:
+    """Tracks the agent's progress and context across multiple steps."""
+    start_url: str
+    mission_prompt: str
+    visited_urls: List[str] = field(default_factory=list)
+    collected_tokens: Dict[str, Any] = field(default_factory=dict)
+    answers: List[str] = field(default_factory=list)
 
 @dataclass
 class PerceptionResult:
+    """Holds structured information perceived from a web resource."""
     url: str
     status: int
-    html: str
-    soup: BeautifulSoup
+    content_type: str
+    # Populated for text/html
+    html: Optional[str] = None
+    soup: Optional[BeautifulSoup] = None
+    page_summary: Optional[str] = None # NEW: Concise summary for LLM
     links: List[str] = field(default_factory=list)
     forms: List[Dict[str, Any]] = field(default_factory=list)
     buttons: List[Dict[str, Any]] = field(default_factory=list)
     hidden_inputs: Dict[str, str] = field(default_factory=dict)
+    # Populated for application/json
+    json_data: Optional[Dict[str, Any]] = None
+    # Populated for other text/* types
+    raw_text: Optional[str] = None
+
 
 @dataclass
 class ReasoningDecision:
-    action: str                        # e.g., "submit_form", "follow_link", "extract_token", "halt"
+    action: str                       # e.g., "submit_form", "follow_link", "extract_answer", "halt"
     target: Optional[str] = None       # url or form index
     details: Dict[str, Any] = field(default_factory=dict)
     rationale: str = ""
@@ -143,53 +167,55 @@ class Perception:
         stop=stop_after_attempt(4),
     )
     async def fetch(self, url: str) -> PerceptionResult:
-        """Fetch HTML, parse DOM, and extract structured cues. Retries with backoff for resilience."""
+        """Fetches content from a URL and perceives its structure based on content type."""
         t0 = time.perf_counter()
         self.log.info(f"GET {url}", extra={"phase": "perception", "context": {"url": url}})
         resp = await self.client.get(url, follow_redirects=True)
         dt = round((time.perf_counter() - t0) * 1000, 1)
 
-        html = resp.text or ""
-        soup = BeautifulSoup(html, "lxml")  # lxml is fast/robust
+        content_type = resp.headers.get("content-type", "").lower()
+        result = PerceptionResult(url=str(resp.url), status=resp.status_code, content_type=content_type)
 
-        links = [urljoin(str(resp.url), a.get("href", "")) for a in soup.find_all("a", href=True)]
-        forms = self._parse_forms(soup, base=str(resp.url))
-        buttons = self._parse_buttons(soup)
-        hidden_inputs = {i.get("name", ""): i.get("value", "") for i in soup.find_all("input", {"type": "hidden"}) if i.get("name")}
+        if "application/json" in content_type:
+            result.json_data = resp.json()
+            log_ctx = {"url": str(resp.url), "status": resp.status_code, "ms": dt, "type": "json"}
+        elif "text/html" in content_type:
+            html = resp.text
+            soup = BeautifulSoup(html, "lxml")
+            result.html = html
+            result.soup = soup
+            result.links = [urljoin(str(resp.url), a.get("href", "")) for a in soup.find_all("a", href=True)]
+            result.forms = self._parse_forms(soup, base=str(resp.url))
+            result.buttons = self._parse_buttons(soup)
+            result.hidden_inputs = {i.get("name", ""): i.get("value", "") for i in soup.find_all("input", {"type": "hidden"}) if i.get("name")}
+            result.page_summary = self._summarize_html_for_llm(soup)
+            log_ctx = {
+                "url": str(resp.url), "status": resp.status_code, "ms": dt, "type": "html",
+                "links": len(result.links), "forms": len(result.forms), "hidden": len(result.hidden_inputs)
+            }
+            if self.cfg.debug_dump_html:
+                fname = f"snapshot_{int(time.time())}.html"
+                with open(fname, "w", encoding="utf-8") as f: f.write(html)
+                self.log.info("HTML snapshot written", extra={"phase": "perception", "context": {"file": fname}})
+        else: # Handle as plain text as a fallback
+            result.raw_text = resp.text
+            log_ctx = {"url": str(resp.url), "status": resp.status_code, "ms": dt, "type": "text"}
 
-        if self.cfg.debug_dump_html:
-            fname = f"snapshot_{int(time.time())}.html"
-            with open(fname, "w", encoding="utf-8") as f:
-                f.write(html)
-            self.log.info("HTML snapshot written", extra={"phase": "perception", "context": {"file": fname}})
 
-        self.log.info(
-            "Fetched",
-            extra={
-                "phase": "perception",
-                "context": {
-                    "url": str(resp.url),
-                    "status": resp.status_code,
-                    "ms": dt,
-                    "links": len(links),
-                    "forms": len(forms),
-                    "hidden_inputs": len(hidden_inputs),
-                },
-            },
-        )
+        self.log.info("Fetched", extra={"phase": "perception", "context": log_ctx})
+        return result
 
-        return PerceptionResult(
-            url=str(resp.url),
-            status=resp.status_code,
-            html=html,
-            soup=soup,
-            links=links,
-            forms=forms,
-            buttons=buttons,
-            hidden_inputs=hidden_inputs,
-        )
+    def _summarize_html_for_llm(self, soup: BeautifulSoup) -> str:
+        """Extracts key textual content from HTML to create a concise summary for an LLM prompt."""
+        texts = []
+        for tag in soup.find_all(['h1', 'h2', 'h3', 'p', 'li', 'span', 'div', 'label', 'button']):
+            text = tag.get_text(strip=True)
+            if text and len(text) > 5: # Filter out noise
+                texts.append(f"<{tag.name}> {text}")
+        return "\n".join(texts[:30]) # Limit summary length
 
     def _parse_forms(self, soup: BeautifulSoup, base: str) -> List[Dict[str, Any]]:
+        # ... (no changes from original)
         forms = []
         for idx, form in enumerate(soup.find_all("form")):
             method = (form.get("method") or "GET").upper()
@@ -197,20 +223,18 @@ class Perception:
             inputs = {}
             for inp in form.find_all(["input", "textarea", "select"]):
                 name = inp.get("name")
-                if not name:
-                    continue
+                if not name: continue
                 if inp.name == "select":
                     selected = inp.find("option", selected=True)
                     inputs[name] = selected.get("value") if selected else (inp.find("option").get("value") if inp.find("option") else "")
                 elif inp.get("type", "").lower() in ["checkbox", "radio"]:
-                    if inp.has_attr("checked"):
-                        inputs[name] = inp.get("value", "on")
-                else:
-                    inputs[name] = inp.get("value", "")
+                    if inp.has_attr("checked"): inputs[name] = inp.get("value", "on")
+                else: inputs[name] = inp.get("value", "")
             forms.append({"index": idx, "method": method, "action": action, "inputs": inputs})
         return forms
 
     def _parse_buttons(self, soup: BeautifulSoup) -> List[Dict[str, Any]]:
+        # ... (no changes from original)
         btns = []
         for b in soup.find_all(["button", "input"], {"type": ["submit", "button"]}):
             label = (b.get_text(strip=True) or b.get("value") or "").lower()
@@ -219,71 +243,84 @@ class Perception:
 
 
 # ------------------------------
-# Reasoning Engine (rule-based)
+# Reasoning Engine (LLM-based)
 # ------------------------------
 
-class ReasoningEngine:
-    def __init__(self, logger: logging.Logger):
+class GeminiReasoningEngine:
+    """Uses Gemini to decide the next action based on perceived context and mission state."""
+    def __init__(self, logger: logging.Logger, api_key: Optional[str] = None):
         self.log = logger
+        if not api_key:
+            raise ValueError("Gemini API key not found. Please set the GEMINI_API_KEY environment variable.")
+        genai.configure(api_key=api_key)
+        self.model = genai.GenerativeModel('gemini-1.5-flash')
 
-    def decide(self, p: PerceptionResult, questions: Optional[List[str]] = None) -> ReasoningDecision:
-        """
-        Heuristics:
-          1) If there is a clear "start" or "submit" button/form, prefer submitting the first form.
-          2) If page contains suspicious hidden token (e.g., 'token', 'csrf', or base64-ish), extract it.
-          3) If a single link looks like "start" or "challenge", follow it.
-          4) Otherwise halt and return extracted candidates.
-        """
-        soup_text = p.soup.get_text(separator=" ", strip=True).lower()
+    async def decide(self, p: PerceptionResult, state: MissionState) -> ReasoningDecision:
+        """Constructs a prompt and queries the LLM for the next best action."""
+        prompt = self._build_prompt(p, state)
+        self.log.info("Querying LLM for decision", extra={"phase": "reasoning", "context": {"prompt_length": len(prompt)}})
 
-        # 2) Hidden token detection
-        token_candidates = {}
-        for k, v in p.hidden_inputs.items():
-            if any(x in k.lower() for x in ["token", "csrf", "secret", "auth"]):
-                token_candidates[k] = v
-        # Also scan page for base64-looking strings
-        b64_matches = re.findall(r"\b[A-Za-z0-9+\/]{16,}={0,2}\b", p.html)
-        if b64_matches:
-            token_candidates.setdefault("base64_candidates", b64_matches[:5])
+        try:
+            response = await self.model.generate_content_async(prompt)
+            # Clean markdown code block formatting if present
+            cleaned_response = re.sub(r"```json\n?|\n?```", "", response.text, flags=re.DOTALL).strip()
+            decision_json = json.loads(cleaned_response)
+            decision = ReasoningDecision(**decision_json)
+            self.log.info(f"LLM Decision: {decision.action}", extra={"phase": "reasoning", "context": decision.__dict__})
+            return decision
+        except Exception as e:
+            self.log.error("LLM reasoning failed", extra={"phase": "reasoning", "context": {"error": str(e), "response": response.text if 'response' in locals() else 'N/A'}})
+            return ReasoningDecision(action="halt", rationale=f"LLM failure: {e}")
 
-        # 1) Find a form with a submit-looking button or input
+    def _build_prompt(self, p: PerceptionResult, state: MissionState) -> str:
+        """Constructs a detailed prompt for the Gemini model."""
+        # Provide a summary of what's on the page
+        if p.page_summary:
+            content_summary = f"The current page at {p.url} contains the following text:\n---\n{p.page_summary}\n---"
+        elif p.json_data:
+            content_summary = f"The current resource at {p.url} is JSON data:\n---\n{json.dumps(p.json_data, indent=2)}\n---"
+        else:
+            content_summary = f"The resource at {p.url} appears to be plain text or an unknown format."
+
+        # Structure the available actions
+        actions_str = ""
+        if p.links:
+            actions_str += f"\n- Available Links:\n" + "\n".join(f"  - {link}" for link in p.links[:10])
         if p.forms:
-            # Try to prefer a form whose action or inputs look relevant
-            for frm in p.forms:
-                if "start" in frm["action"].lower() or any("token" in k.lower() for k in frm["inputs"].keys()):
-                    self._log_decision("submit_form", f"Form {frm['index']} seems relevant (action or inputs).", frm)
-                    return ReasoningDecision(action="submit_form", target=str(frm["index"]), details=frm,
-                                             rationale="Relevant form (action contains 'start' or token field present).")
-            # Fallback: first form
-            frm = p.forms[0]
-            self._log_decision("submit_form", "No specific signal; submitting first form.", frm)
-            return ReasoningDecision(action="submit_form", target=str(frm["index"]), details=frm,
-                                     rationale="Fallback: submit first form on page.")
+            actions_str += f"\n- Available Forms:\n" + "\n".join(
+                f"  - Form {f['index']} (Method: {f['method']}, Action: {f['action']}, Inputs: {list(f['inputs'].keys())})" for f in p.forms
+            )
 
-        # 3) Look for actionable links
-        starty = [lnk for lnk in p.links if any(word in lnk.lower() for word in ["start", "challenge", "submit"])]
-        if starty:
-            self._log_decision("follow_link", "Found start/challenge link.", {"url": starty[0]})
-            return ReasoningDecision(action="follow_link", target=starty[0], details={"url": starty[0]},
-                                     rationale="Link suggests start/challenge/submit action.")
+        # The core instruction to the LLM
+        return f"""
+You are an autonomous web agent. Your mission is to solve a challenge.
+Your current mission objective is: "{state.mission_prompt}"
 
-        # 2 alt) If tokens found but no forms/links, extract and halt
-        if token_candidates:
-            self._log_decision("extract_token", "Found token-like hidden inputs or base64 strings.", token_candidates)
-            return ReasoningDecision(action="extract_token", details=token_candidates,
-                                     rationale="Token-like artifacts detected.")
+You have already visited these URLs: {state.visited_urls}
+You have collected these tokens/data so far: {state.collected_tokens}
 
-        # 4) Nothing obvious
-        self._log_decision("halt", "No obvious action; returning perception artifacts.", {})
-        return ReasoningDecision(action="halt", details={"links": p.links[:10], "hidden": p.hidden_inputs},
-                                 rationale="No forms or obvious links; manual reasoning needed.")
+{content_summary}
 
-    def _log_decision(self, action: str, msg: str, details: Dict[str, Any]):
-        self.log.info(
-            f"Decision: {action} - {msg}",
-            extra={"phase": "reasoning", "context": {"action": action, "details": details}},
-        )
+Based on the mission and the content above, what is the single best next action to take?
+Your available actions are:
+1.  `follow_link`: Choose this if a link seems to lead to the next step.
+2.  `submit_form`: Choose this to submit a form.
+3.  `extract_answer`: Choose this if you have found the final answer or a critical piece of information.
+4.  `halt`: Choose this if you are stuck or believe the mission is complete.
 
+Please respond ONLY with a JSON object in the following format:
+{{
+  "action": "action_name",
+  "target": "the_full_url_to_follow_or_the_form_index",
+  "details": {{ "key": "any relevant data, e.g., the answer you found" }},
+  "rationale": "a brief explanation for your choice"
+}}
+
+Here are the specific interactable elements on the page:
+{actions_str}
+
+Now, provide your decision as a single JSON object.
+"""
 
 # ------------------------------
 # Action Executor
@@ -294,22 +331,26 @@ class ActionExecutor:
         self.client = client
         self.log = logger
         self.cfg = cfg
+        # The perception layer is needed to re-parse results after an action
+        self.perception = Perception(client, logger, cfg)
 
-    async def execute(self, decision: ReasoningDecision, current: PerceptionResult) -> Optional[PerceptionResult]:
+    async def execute(self, decision: ReasoningDecision, current: PerceptionResult, state: MissionState) -> Optional[PerceptionResult]:
         if decision.action == "follow_link" and decision.target:
-            return await self._goto(decision.target)
+            return await self.perception.fetch(decision.target)
         if decision.action == "submit_form" and decision.target is not None:
             idx = int(decision.target)
-            if 0 <= idx < len(current.forms):
-                return await self._submit(current.url, current.forms[idx])
-        if decision.action == "extract_token":
-            # Nothing to navigate; just log and stop.
-            self.log.info("Token extracted", extra={"phase": "action", "context": decision.details})
-            return None
+            if current.forms and 0 <= idx < len(current.forms):
+                return await self._submit(current.forms[idx])
+        if decision.action == "extract_answer":
+            self.log.info("Answer extracted", extra={"phase": "action", "context": decision.details})
+            # Update mission state with the found answer
+            if "answer" in decision.details:
+                state.answers.append(decision.details["answer"])
+            return None # Halts the loop
         if decision.action == "halt":
-            self.log.info("Halting as per decision.", extra={"phase": "action"})
+            self.log.info("Halting as per decision.", extra={"phase": "action", "context": {"rationale": decision.rationale}})
             return None
-        self.log.warning("Unknown action; halting.", extra={"phase": "action", "context": decision.__dict__})
+        self.log.warning("Unknown or invalid action; halting.", extra={"phase": "action", "context": decision.__dict__})
         return None
 
     @retry(
@@ -318,52 +359,19 @@ class ActionExecutor:
         wait=wait_exponential_jitter(initial=0.4, max=3.0),
         stop=stop_after_attempt(4),
     )
-    async def _goto(self, url: str) -> PerceptionResult:
-        self.log.info(f"Navigating to {url}", extra={"phase": "action", "context": {"url": url}})
-        resp = await self.client.get(url, follow_redirects=True)
-        soup = BeautifulSoup(resp.text or "", "lxml")
-        return PerceptionResult(
-            url=str(resp.url),
-            status=resp.status_code,
-            html=resp.text or "",
-            soup=soup,
-            links=[urljoin(str(resp.url), a.get("href", "")) for a in soup.find_all("a", href=True)],
-            forms=[],  # Will be filled if needed by calling Perception.parse methods; here we keep simple
-            buttons=[],
-            hidden_inputs={i.get("name", ""): i.get("value", "") for i in soup.find_all("input", {"type": "hidden"}) if i.get("name")},
-        )
-
-    @retry(
-        reraise=True,
-        retry=retry_if_exception_type((httpx.HTTPError, asyncio.TimeoutError)),
-        wait=wait_exponential_jitter(initial=0.4, max=3.0),
-        stop=stop_after_attempt(4),
-    )
-    async def _submit(self, base: str, form: Dict[str, Any]) -> PerceptionResult:
-        """Submit form by method with collected inputs."""
+    async def _submit(self, form: Dict[str, Any]) -> PerceptionResult:
+        """Submit form and return a new PerceptionResult."""
         method = form["method"]
-        action = form["action"] or base
-        data = {k: v for k, v in form["inputs"].items() if k}  # keep named inputs only
-        self.log.info(
-            f"Submitting form {method} {action}",
-            extra={"phase": "action", "context": {"method": method, "action": action, "fields": list(data.keys())}},
-        )
+        action = form["action"]
+        data = {k: v for k, v in form["inputs"].items() if k}
+        self.log.info(f"Submitting form {method} {action}", extra={"phase": "action", "context": {"action": action, "fields": list(data.keys())}})
+
         if method == "GET":
             resp = await self.client.get(action, params=data, follow_redirects=True)
         else:
             resp = await self.client.post(action, data=data, follow_redirects=True)
-        soup = BeautifulSoup(resp.text or "", "lxml")
-        return PerceptionResult(
-            url=str(resp.url),
-            status=resp.status_code,
-            html=resp.text or "",
-            soup=soup,
-            links=[urljoin(str(resp.url), a.get("href", "")) for a in soup.find_all("a", href=True)],
-            forms=[],
-            buttons=[],
-            hidden_inputs={i.get("name", ""): i.get("value", "") for i in soup.find_all("input", {"type": "hidden"}) if i.get("name")},
-        )
-
+        # After submitting, we must re-perceive the new page state
+        return await self.perception.fetch(str(resp.url))
 
 # ------------------------------
 # Agent Orchestrator
@@ -373,19 +381,15 @@ class Agent:
     def __init__(self, cfg: Optional[AgentConfig] = None, logger: Optional[logging.Logger] = None):
         self.cfg = cfg or AgentConfig()
         self.log, self.listener = (logger, None) if logger else build_async_logger()
-        headers = {"User-Agent": self.cfg.user_agent, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+        headers = {"User-Agent": self.cfg.user_agent, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8"}
         limits = httpx.Limits(max_connections=self.cfg.max_connections, max_keepalive_connections=self.cfg.max_keepalive)
         self.client = httpx.AsyncClient(
-            headers=headers,
-            timeout=self.cfg.timeout,
-            limits=limits,
-            http2=self.cfg.http2,
-            verify=self.cfg.verify_ssl,
-            follow_redirects=True,
-            max_redirects=self.cfg.max_redirects,
+            headers=headers, timeout=self.cfg.timeout, limits=limits,
+            http2=self.cfg.http2, verify=self.cfg.verify_ssl,
+            follow_redirects=True, max_redirects=self.cfg.max_redirects,
         )
         self.perception = Perception(self.client, self.log, self.cfg)
-        self.reasoning = ReasoningEngine(self.log)
+        self.reasoning = GeminiReasoningEngine(self.log, api_key=os.getenv("GEMINI_API_KEY"))
         self.action = ActionExecutor(self.client, self.log, self.cfg)
 
     async def close(self):
@@ -394,87 +398,33 @@ class Agent:
             self.listener.stop()
 
     async def run(self, url: str, questions: Optional[List[str]] = None, max_steps: int = 5) -> Dict[str, Any]:
-        """
-        High-level loop:
-          1) Perceive
-          2) Reason
-          3) Act
-        Continue until halt or max_steps.
-        """
-        self.log.info("Agent start", extra={"phase": "lifecycle", "context": {"url": url, "max_steps": max_steps}})
+        """High-level loop: Perceive -> Reason -> Act."""
+        state = MissionState(start_url=url, mission_prompt=(questions[0] if questions else "Find a hidden code or flag."))
+        self.log.info("Agent start", extra={"phase": "lifecycle", "context": {"url": url, "mission": state.mission_prompt}})
         step = 0
         current: Optional[PerceptionResult] = None
-        artifacts: Dict[str, Any] = {"tokens": [], "visited": []}
 
         try:
-            # Initial perception
             current = await self.perception.fetch(url)
-            artifacts["visited"].append(current.url)
+            state.visited_urls.append(current.url)
 
             while step < max_steps and current:
                 step += 1
-                self.log.info("Step", extra={"phase": "lifecycle", "context": {"step": step}})
+                self.log.info("Step", extra={"phase": "lifecycle", "context": {"step": step, "url": current.url}})
 
-                decision = self.reasoning.decide(current, questions)
-                # If decision is to extract tokens, collect them and stop
-                if decision.action == "extract_token":
-                    artifacts["tokens"].append(decision.details)
-                    break
-
-                nxt = await self.action.execute(decision, current)
+                decision = await self.reasoning.decide(current, state)
+                nxt = await self.action.execute(decision, current, state)
                 if not nxt:
-                    break
+                    break # Halt or extraction occurred
 
-                # Re-run perception on the newly loaded page to get full forms/links/buttons
-                current = await self.perception.fetch(nxt.url)
-                artifacts["visited"].append(current.url)
+                current = nxt
+                if current.url not in state.visited_urls:
+                    state.visited_urls.append(current.url)
 
-            # Final extraction attempt: search for code-like strings if requested by mission
-            code_candidates = self._extract_codes(current) if current else []
-            if code_candidates:
-                artifacts.setdefault("candidates", []).extend(code_candidates)
-
-            self.log.info("Agent done", extra={"phase": "lifecycle", "context": artifacts})
-            return {
-                "answers": artifacts.get("candidates") or artifacts.get("tokens") or [],
-                "artifacts": artifacts,
-            }
+            self.log.info("Agent done", extra={"phase": "lifecycle", "context": state.__dict__})
+            return {"answers": state.answers, "artifacts": state.__dict__}
         finally:
             await self.close()
-
-    def _extract_codes(self, p: Optional[PerceptionResult]) -> List[str]:
-        """
-        Post-pass heuristic for hidden/encoded strings (base64, hex, obvious 'code: XXXX').
-        """
-        if not p:
-            return []
-        html = p.html
-        out: List[str] = []
-
-        # Base64 blobs (trim to plausible tokens)
-        for m in re.findall(r"\b[A-Za-z0-9+\/]{16,}={0,2}\b", html):
-            # Filter out obvious images/data URIs
-            if not m.lower().startswith(("data", "src")):
-                out.append(m)
-
-        # 'code: XYZ' patterns
-        for m in re.findall(r"(?:code|token)\s*[:=]\s*([A-Za-z0-9_-]{6,})", html, flags=re.I):
-            out.append(m)
-
-        # Hidden input values that look like codes
-        for k, v in p.hidden_inputs.items():
-            if v and len(v) >= 6:
-                out.append(v)
-
-        # Deduplicate, keep order
-        seen = set()
-        uniq = []
-        for s in out:
-            if s not in seen:
-                uniq.append(s)
-                seen.add(s)
-        return uniq
-
 
 # ------------------------------
 # Example main
@@ -482,16 +432,28 @@ class Agent:
 
 async def _demo():
     """
-    Replace the demo URL with your challenge URL. For HackRx Round 5, you will
-    receive a URL like: https://register.hackrx.in/showdown/startChallenge/<base64Token>
-    (The agent tries to uncover hidden elements and follow 'start'/'submit' flows.)
+    Demo of the agent. Replace the sample URL with your actual challenge URL.
+    For HackRx Round 5, this will be something like:
+    https://register.hackrx.in/showdown/startChallenge/<base64Token>
     """
-    cfg = AgentConfig(debug_dump_html=False)
+    cfg = AgentConfig(debug_dump_html=True) # Enable HTML snapshots for debugging
     agent = Agent(cfg)
-    # --- SAMPLE: replace with actual challenge URL you receive at runtime
-    url = "https://example.org/"
-    result = await agent.run(url, questions=["What is the challenge name?"])
+
+    # --- IMPORTANT ---
+    # Replace this with the ACTUAL challenge URL you receive at runtime.
+    # Using a placeholder that has a form to demonstrate.
+    url = "https://httpbin.org/forms/post"
+    question = "Find the name of the pizza toppings and submit the form."
+
+    result = await agent.run(url, questions=[question])
+    print("\n--- FINAL RESULT ---")
     print(json.dumps(result, indent=2))
+    print("--------------------")
 
 if __name__ == "__main__":
+    # Check for API key before running
+    if not os.getenv("GEMINI_API_KEY"):
+        print("FATAL: GEMINI_API_KEY environment variable not set.")
+        print("Please create a .env file and add your key: GEMINI_API_KEY='...'")
+        sys.exit(1)
     asyncio.run(_demo())
